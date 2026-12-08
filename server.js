@@ -64,7 +64,7 @@ async function gemini(model, path, payload, timeoutMs) {
     }
     if (res.status === 401 || res.status === 403 || (res.status === 400 && /API key|API_KEY_INVALID|location is not supported|FAILED_PRECONDITION/i.test(body))) { key.auth = true; continue; }   // bad / revoked key: skip until restart (env edit restarts)
     if (res.status >= 500) { key.cool[model] = Date.now() + 4000; continue; }
-    return { status: res.status, body };   // 400 / 404: request or model problem, not the key's fault
+    return { status: res.status, body, why: why.split(' ')[0] };   // 400 / 404: request or model problem, not the key's fault
   }
   return { quota: true, retryMs: soonest(model) };
 }
@@ -154,7 +154,7 @@ async function chat(req, res, inst, j, ip) {
     r = x; break;
   }
   if (!r) return tooMany(res, 'model quota', best === Infinity ? 60000 : best, best > 600000 && best !== Infinity);
-  if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error' } });
+  if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error', status: r.why || '' } });
   const text = await r.res.text(); r.res._clear();
   budget.text++; if (mode === 'chat') { b.chat++; b.min.push(now); } else b.check++;
   log('chat', mode, used, r.key.id);
@@ -173,7 +173,7 @@ async function tts(req, res, inst, j) {
   let r = null, model = null, best = Infinity;
   for (const m of models) { const x = await gemini(m, ':streamGenerateContent?alt=sse', payload, 30000); if (x.quota) { best = Math.min(best, x.retryMs); continue; } r = x; model = m; break; }
   if (!r) return tooMany(res, 'voice quota', best, best > 600000);
-  if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error' } });
+  if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error', status: r.why || '' } });
   budget.tts++; b.tts++;
   log('tts', model, r.key.id);
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-tts-model': model });
