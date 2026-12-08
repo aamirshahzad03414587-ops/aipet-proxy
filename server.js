@@ -54,12 +54,14 @@ async function gemini(model, path, payload, timeoutMs) {
     if (res.ok) { key.ok++; key.last = Date.now(); res._clear = () => clearTimeout(t); return { res, key }; }
     clearTimeout(t);
     const body = await res.text().catch(() => '');
-    key.fail++; log('upstream', model, key.id, res.status);
+    key.fail++;
+    let why = ''; try { const e = JSON.parse(body).error || {}; why = (e.status || '') + ' ' + String(e.message || '').replace(/AIza[\w-]+/g, '[key]').slice(0, 120); } catch (e) {}
+    log('upstream', model, key.id, res.status, why);
     if (res.status === 429 || body.includes('RESOURCE_EXHAUSTED')) {
       const day = /PerDay|per day/i.test(body); const ms = retryMsOf(body);
       key.cool[model] = Date.now() + (day ? Math.max(ms, 3600e3) : Math.max(ms + 1500, 8000)); continue;
     }
-    if (res.status === 401 || res.status === 403 || (res.status === 400 && /API key|API_KEY_INVALID/i.test(body))) { key.auth = true; continue; }   // bad / revoked key: skip until restart (env edit restarts)
+    if (res.status === 401 || res.status === 403 || (res.status === 400 && /API key|API_KEY_INVALID|location is not supported|FAILED_PRECONDITION/i.test(body))) { key.auth = true; continue; }   // bad / revoked key: skip until restart (env edit restarts)
     if (res.status >= 500) { key.cool[model] = Date.now() + 4000; continue; }
     return { status: res.status, body };   // 400 / 404: request or model problem, not the key's fault
   }
