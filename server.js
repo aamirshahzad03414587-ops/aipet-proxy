@@ -8,6 +8,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const PERSONA = require('./persona.json');
+const billing = require('./billing');
 
 const env = (k, d) => (process.env[k] !== undefined && process.env[k] !== '' ? process.env[k] : d);
 const num = (k, d) => { const v = Number(env(k, d)); return Number.isFinite(v) ? v : d; };
@@ -25,7 +26,8 @@ const TAGS = new Set(['[warmly, playfully]','[cheerfully, playfully]','[shyly, s
 const TASK_TYPES = env('TASK_TYPES', 'open,alarm,timer,reminder,calendar,call,text,search,maps,music,flashlight_on,flashlight_off,battery');
 const LIM = {
   bodyBytes: num('MAX_BODY', 24000), userChars: 600, turnChars: 700, turns: 10, ctxChars: 500, ttsChars: 320, audioB64: 200000,
-  chatPerMin: num('CHAT_PER_MIN', 8), chatPerDay: num('CHAT_PER_DAY', 150), ttsPerDay: num('TTS_PER_DAY', 8), checkPerDay: 10,
+  chatPerMin: num('CHAT_PER_MIN', 8), freeText: num('FREE_TEXT_DAY', 10), freeVoice: num('FREE_VOICE_DAY', 5), premiumPerDay: num('PREMIUM_PER_DAY', 300), checkPerDay: 10,
+  adChats: num('AD_REWARD_CHATS', 3), adsPerDay: num('ADS_PER_DAY', 5), adsTrustClient: env('ADS_TRUST_CLIENT', '1') === '1',
   ipPerDay: num('IP_PER_DAY', 600), budgetText: num('BUDGET_TEXT_DAY', 1200), budgetTts: num('BUDGET_TTS_DAY', 30), skewMs: 10 * 60 * 1000,
 };
 
@@ -72,10 +74,16 @@ async function gemini(model, path, payload, timeoutMs) {
 // ------------------------------------------------------------------ limits (in memory; reset on restart / at UTC midnight)
 let day = new Date().toISOString().slice(0, 10);
 let budget = { text: 0, tts: 0 };
-const perInstall = new Map(), perIp = new Map();
-function rollDay() { const d = new Date().toISOString().slice(0, 10); if (d !== day) { day = d; budget = { text: 0, tts: 0 }; perInstall.clear(); perIp.clear(); } }
+const perInstall = new Map(), perIp = new Map(), seenTx = new Set();
+function rollDay() { const d = new Date().toISOString().slice(0, 10); if (d !== day) { day = d; budget = { text: 0, tts: 0 }; perInstall.clear(); perIp.clear(); seenTx.clear(); } }
 function msToMidnight() { const n = new Date(); return Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() + 1) - n.getTime(); }
-function bucket(map, id) { let b = map.get(id); if (!b) { b = { chat: 0, tts: 0, check: 0, min: [], n: 0 }; map.set(id, b); } return b; }
+/** per-install usage survives the free host's sleep/restart when Firestore is configured (memory-only otherwise) */
+async function ubucket(inst) {
+  if (!perInstall.has(inst)) { const saved = await billing.get('usage', day + ':' + inst).catch(() => null); const b = bucket(perInstall, inst); if (saved) for (const k of ['chat', 'tts', 'check', 'bonus', 'ads', 'rep']) if (typeof saved[k] === 'number') b[k] = saved[k]; }
+  return bucket(perInstall, inst);
+}
+function usave(inst) { const b = perInstall.get(inst); if (b) billing.put('usage', day + ':' + inst, { chat: b.chat, tts: b.tts, check: b.check, bonus: b.bonus, ads: b.ads, rep: b.rep || 0 }).catch(() => {}); }
+function bucket(map, id) { let b = map.get(id); if (!b) { b = { chat: 0, tts: 0, check: 0, min: [], n: 0, bonus: 0, ads: 0, paidAt: 0, paidVoice: 0 }; map.set(id, b); } return b; }
 
 // ------------------------------------------------------------------ helpers
 const send = (res, code, obj, extra) => { res.writeHead(code, Object.assign({ 'content-type': 'application/json', 'cache-control': 'no-store' }, extra || {})); res.end(JSON.stringify(obj)); };
@@ -83,6 +91,15 @@ const send = (res, code, obj, extra) => { res.writeHead(code, Object.assign({ 'c
 function tooMany(res, why, ms, perDay) {
   const s = Math.max(1, Math.ceil(ms / 1000));
   send(res, 429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: `${why}. Please retry in ${s}s.${perDay ? ' (PerDay)' : ''}` }, reason: why }, { 'retry-after': String(s) });
+}
+/** free allowance used up: 429 with a reason the app turns into her pleading line + the paywall */
+function limit(res, reason, e) {
+  send(res, 429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: `${reason}. Please retry in ${Math.ceil(msToMidnight() / 1000)}s. (PerDay)` }, reason, hearts: (e && e.hearts) || 0, billing: billing.configured() }, { 'retry-after': String(Math.ceil(msToMidnight() / 1000)) });
+}
+async function status(inst) {
+  const b = await ubucket(inst); const e = await billing.refresh(inst, await billing.ent(inst)); const prem = billing.premium(e);
+  return { ok: true, premium: prem, premiumUntil: e.subUntil || 0, hearts: e.hearts || 0, freeTextLeft: Math.max(0, LIM.freeText - b.chat), freeVoiceLeft: Math.max(0, LIM.freeVoice - b.tts),
+    bonus: b.bonus, adsLeft: Math.max(0, LIM.adsPerDay - b.ads), adChats: LIM.adChats, billing: billing.configured(), storage: billing.storage(), resetInS: Math.ceil(msToMidnight() / 1000) };
 }
 function readBody(req, max) {
   return new Promise((resolve, reject) => {
@@ -117,12 +134,18 @@ const noThinking = new Set();   // models that rejected thinkingConfig
 
 // ------------------------------------------------------------------ endpoints
 async function chat(req, res, inst, j, ip) {
-  const b = bucket(perInstall, inst), now = Date.now();
+  const b = await ubucket(inst), now = Date.now();
   const mode = j.mode === 'check' ? 'check' : 'chat';
+  let pay = 'free', e = null;
   if (mode === 'chat') {
     b.min = b.min.filter(t => now - t < 60000);
     if (b.min.length >= LIM.chatPerMin) return tooMany(res, 'install rate limit', 60000 - (now - b.min[0]), false);
-    if (b.chat >= LIM.chatPerDay) return tooMany(res, 'install daily limit', msToMidnight(), true);
+    e = await billing.refresh(inst, await billing.ent(inst));
+    if (billing.premium(e)) { pay = 'premium'; if (b.chat >= LIM.premiumPerDay) return tooMany(res, 'fair use limit', msToMidnight(), true); }
+    else if (b.chat < LIM.freeText) pay = 'free';
+    else if (b.bonus > 0) pay = 'bonus';
+    else if ((e.hearts || 0) > 0) pay = 'heart';
+    else return limit(res, 'free_limit', e);
   } else if (b.check >= LIM.checkPerDay) return tooMany(res, 'install daily limit', msToMidnight(), true);
   if (budget.text >= LIM.budgetText) return tooMany(res, 'daily budget', msToMidnight(), true);
   const model = TEXT_MODELS.includes(j.model) ? j.model : TEXT_MODELS[0];
@@ -157,13 +180,20 @@ async function chat(req, res, inst, j, ip) {
   if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error', status: r.why || '' } });
   const text = await r.res.text(); r.res._clear();
   budget.text++; if (mode === 'chat') { b.chat++; b.min.push(now); } else b.check++;
+  if (pay === 'bonus') { b.bonus--; b.paidAt = now; b.paidVoiceUsed = false; } else if (pay === 'heart') { e.hearts = Math.max(0, e.hearts - 1); await billing.saveEnt(inst, e); b.paidAt = now; b.paidVoiceUsed = false; }
+  usave(inst); res.setHeader('x-pay', pay); if (e) res.setHeader('x-hearts', String(e.hearts || 0));
   log('chat', mode, used, r.key.id);
   res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(text);
 }
 
 async function tts(req, res, inst, j) {
-  const b = bucket(perInstall, inst);
-  if (b.tts >= LIM.ttsPerDay) return tooMany(res, 'install voice limit', msToMidnight(), true);
+  const b = await ubucket(inst); const now = Date.now();
+  const e = await billing.ent(inst);
+  let voicePay = 'free';
+  if (billing.premium(e)) voicePay = 'premium';
+  else if (b.tts < LIM.freeVoice) voicePay = 'free';
+  else if (b.paidAt && now - b.paidAt < 120000 && !b.paidVoiceUsed) voicePay = 'paid';   // a reply paid with a heart or an ad reward also gets her voice
+  else return limit(res, 'voice_limit', e);
   if (budget.tts >= LIM.budgetTts) return tooMany(res, 'daily voice budget', msToMidnight(), true);
   const text = clip(j.text, LIM.ttsChars).replace(/[\[\]<>]/g, ' ').trim(); if (!text) return send(res, 400, { error: { code: 400, message: 'empty' } });
   const tag = TAGS.has(j.tag) ? j.tag : '[playfully, teasing]';
@@ -174,7 +204,7 @@ async function tts(req, res, inst, j) {
   for (const m of models) { const x = await gemini(m, ':streamGenerateContent?alt=sse', payload, 30000); if (x.quota) { best = Math.min(best, x.retryMs); continue; } r = x; model = m; break; }
   if (!r) return tooMany(res, 'voice quota', best, best > 600000);
   if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error', status: r.why || '' } });
-  budget.tts++; b.tts++;
+  budget.tts++; b.tts++; if (voicePay === 'paid') b.paidVoiceUsed = true; usave(inst);
   log('tts', model, r.key.id);
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-tts-model': model });
   try { for await (const chunk of r.res.body) res.write(chunk); } catch (e) { /* client went away or upstream cut */ }
@@ -188,9 +218,20 @@ const server = http.createServer(async (req, res) => {
     rollDay();
     const url = new URL(req.url, 'http://x'); const path = url.pathname;
     if (req.method === 'GET' && (path === '/' || path === '/v1/ping' || path === '/healthz')) {
-      return send(res, 200, { ok: true, service: 'aipet-proxy', v: 1, keys: keys.filter(k => !k.auth).length > 0 });
+      return send(res, 200, { ok: true, service: 'aipet-proxy', v: 2, billing: billing.configured(), keys: keys.filter(k => !k.auth).length > 0 });
     }
-    if (req.method !== 'POST' || (path !== '/v1/chat' && path !== '/v1/tts' && path !== '/v1/report')) return send(res, 404, { error: { code: 404, message: 'not found' } });
+    if (req.method === 'GET' && path === '/v1/ssv') {   // AdMob rewarded-ad server-side verification callback
+      const v = await billing.ssv(url.search.slice(1)).catch(() => null); if (!v || !v.inst) return send(res, 400, { ok: false });
+      if (!seenTx.has(v.tx)) { seenTx.add(v.tx); const b = await ubucket(v.inst); if (b.ads < LIM.adsPerDay) { b.ads++; b.bonus += LIM.adChats; usave(v.inst); } }
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'POST' && path === '/v1/rtdn') {   // Play Real-time Developer Notifications via Pub/Sub push
+      if (!env('RTDN_SECRET', '') || url.searchParams.get('key') !== env('RTDN_SECRET', '')) return send(res, 403, { ok: false });
+      let raw; try { raw = await readBody(req, 20000); } catch (e) { return send(res, 413, { ok: false }); }
+      try { await billing.rtdn(JSON.parse(raw.toString('utf8'))); } catch (e) { log('rtdn error', e && e.message); }
+      return send(res, 200, { ok: true });   // always ack so Pub/Sub does not retry forever
+    }
+    if (req.method !== 'POST' || !['/v1/chat', '/v1/tts', '/v1/report', '/v1/verify', '/v1/me', '/v1/reward'].includes(path)) return send(res, 404, { error: { code: 404, message: 'not found' } });
     if (!keys.length || !APP_SECRETS.length) return send(res, 503, { error: { code: 503, message: 'not configured' } });
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
     const ipb = bucket(perIp, ip); if (++ipb.n > LIM.ipPerDay) return tooMany(res, 'network daily limit', msToMidnight(), true);
@@ -198,6 +239,13 @@ const server = http.createServer(async (req, res) => {
     const inst = verify(req, path, raw); if (!inst) return send(res, 401, { error: { code: 401, message: 'unsigned' } });
     let j; try { j = JSON.parse(raw.toString('utf8')); } catch (e) { return send(res, 400, { error: { code: 400, message: 'bad json' } }); }
     if (path === '/v1/chat') return await chat(req, res, inst, j, ip);
+    if (path === '/v1/me') return send(res, 200, await status(inst));
+    if (path === '/v1/verify') { const r = await billing.verify(inst, j); log('verify', r.code); return send(res, r.code, r.body); }
+    if (path === '/v1/reward') {   // test-ads mode only: the app reports a finished rewarded ad (real ads use /v1/ssv instead)
+      if (!LIM.adsTrustClient) return send(res, 403, { ok: false, message: 'use SSV' });
+      const b = await ubucket(inst); if (b.ads >= LIM.adsPerDay) return send(res, 429, { ok: false, message: 'ad limit' });
+      b.ads++; b.bonus += LIM.adChats; usave(inst); return send(res, 200, await status(inst));
+    }
     if (path === '/v1/report') {   // "Report reply" (Play AI-generated content policy): logged for review; no install id / IP stored with it
       const b = bucket(perInstall, inst); if ((b.rep = (b.rep || 0) + 1) > 10) return tooMany(res, 'report limit', msToMidnight(), true);
       log('REPORT', JSON.stringify({ reason: clip(j.reason, 40), reply: clip(j.reply, 400) }));
