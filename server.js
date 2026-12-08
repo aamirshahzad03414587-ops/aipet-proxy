@@ -1,7 +1,8 @@
 'use strict';
 /*
  * AI Pet proxy (v1.0.0). Holds the Gemini key(s) server-side so the app ships with none.
- * Endpoints: GET /v1/ping (warm-up, no Gemini call), POST /v1/chat (text reply), POST /v1/tts (her voice, SSE stream).
+ * Endpoints: GET /v1/ping (warm-up, no Gemini call), POST /v1/chat (text reply), POST /v1/tts (her voice, SSE stream),
+ * POST /v1/report (user reports an AI reply; logged only).
  * Zero dependencies (Node >= 18: global fetch, crypto). State (rate limits, budgets, key health) is in memory only.
  */
 const http = require('http');
@@ -189,7 +190,7 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && (path === '/' || path === '/v1/ping' || path === '/healthz')) {
       return send(res, 200, { ok: true, service: 'aipet-proxy', v: 1, keys: keys.filter(k => !k.auth).length > 0 });
     }
-    if (req.method !== 'POST' || (path !== '/v1/chat' && path !== '/v1/tts')) return send(res, 404, { error: { code: 404, message: 'not found' } });
+    if (req.method !== 'POST' || (path !== '/v1/chat' && path !== '/v1/tts' && path !== '/v1/report')) return send(res, 404, { error: { code: 404, message: 'not found' } });
     if (!keys.length || !APP_SECRETS.length) return send(res, 503, { error: { code: 503, message: 'not configured' } });
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
     const ipb = bucket(perIp, ip); if (++ipb.n > LIM.ipPerDay) return tooMany(res, 'network daily limit', msToMidnight(), true);
@@ -197,6 +198,11 @@ const server = http.createServer(async (req, res) => {
     const inst = verify(req, path, raw); if (!inst) return send(res, 401, { error: { code: 401, message: 'unsigned' } });
     let j; try { j = JSON.parse(raw.toString('utf8')); } catch (e) { return send(res, 400, { error: { code: 400, message: 'bad json' } }); }
     if (path === '/v1/chat') return await chat(req, res, inst, j, ip);
+    if (path === '/v1/report') {   // "Report reply" (Play AI-generated content policy): logged for review; no install id / IP stored with it
+      const b = bucket(perInstall, inst); if ((b.rep = (b.rep || 0) + 1) > 10) return tooMany(res, 'report limit', msToMidnight(), true);
+      log('REPORT', JSON.stringify({ reason: clip(j.reason, 40), reply: clip(j.reply, 400) }));
+      return send(res, 200, { ok: true });
+    }
     return await tts(req, res, inst, j);
   } catch (e) {
     log('error', e && e.name);
