@@ -1,0 +1,7 @@
+> hey what are you doing?
+  I am just curled up on my little sofa with a blanket, trying to decide if I should watch another drama episode or just head to bed. Mr. Leafy looks so cozy in the moonlight by the window. What are you up to, Aamir?  [sleepy fact=null secret=null topic=evening plans]
+how was your day? -> 429 {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"model quota. Please retry in 1s."},"reason":"model quota"}
+tell me a secret -> 429 {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"model quota. Please retry in 4s."},"reason":"model quota"}
+another secret? -> 429 {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"model quota. Please retry in 4s."},"reason":"model quota"}
+what is 15% of 80? -> 429 {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"model quota. Please retry in 4s."},"reason":"model quota"}
+I am tired today -> 429 {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"model quota. Please retry in 4s."},"reason":"model quota"}

@@ -7,7 +7,7 @@
  */
 const http = require('http');
 const crypto = require('crypto');
-const PERSONA = require('./persona.json');
+const PERSONA2 = require('./persona.js');
 const billing = require('./billing');
 
 const env = (k, d) => (process.env[k] !== undefined && process.env[k] !== '' ? process.env[k] : d);
@@ -25,7 +25,7 @@ const TAGS = new Set(['[warmly, playfully]','[cheerfully, playfully]','[shyly, s
   '[embarrassed, flustered]','[bored, lazily]','[playfully, teasing]']);
 const TASK_TYPES = env('TASK_TYPES', 'open,alarm,timer,reminder,calendar,call,text,search,maps,music,flashlight_on,flashlight_off,battery');
 const LIM = {
-  bodyBytes: num('MAX_BODY', 24000), userChars: 600, turnChars: 700, turns: 10, ctxChars: 500, ttsChars: 320, audioB64: 200000,
+  bodyBytes: num('MAX_BODY', 24000), userChars: 600, turnChars: 700, turns: 16, ctxChars: 500, ttsChars: 320, audioB64: 200000,
   chatPerMin: num('CHAT_PER_MIN', 8), freeText: num('FREE_TEXT_DAY', 10), freeVoice: num('FREE_VOICE_DAY', 5), premiumPerDay: num('PREMIUM_PER_DAY', 300), checkPerDay: 10,
   adChats: num('AD_REWARD_CHATS', 3), adsPerDay: num('ADS_PER_DAY', 5), adsTrustClient: env('ADS_TRUST_CLIENT', '1') === '1',
   ipPerDay: num('IP_PER_DAY', 600), budgetText: num('BUDGET_TEXT_DAY', 1200), budgetTts: num('BUDGET_TTS_DAY', 30), skewMs: 10 * 60 * 1000,
@@ -120,14 +120,7 @@ function verify(req, path, raw) {   // HMAC(app secret, install \n ts \n path \n
   return null;
 }
 const clip = (s, n) => String(s == null ? '' : s).slice(0, n);
-function persona(petName, ctx) {
-  const nm = clip(petName, 24).replace(/[^\p{L}\p{N} '\-]/gu, '').trim();
-  const name = nm ? `Your name is ${nm}; your Master gave you that name and you love it. If he asks who or what you are, say you are ${nm} and that you are his (for example: I'm ${nm}... and I'm yours, Master.). ` : '';
-  let p = PERSONA.head + name + PERSONA.tail.replace('%TASK_TYPES%', TASK_TYPES);
-  const c = clip(ctx, LIM.ctxChars).replace(/[\r\n]+/g, ' ').trim();
-  if (c) p += ' Background facts (use only if relevant): ' + c;
-  return p;
-}
+function persona(petName, ctx, mem) { return PERSONA2.build(petName, ctx, mem); }
 const SAFETY = ['HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_DANGEROUS_CONTENT']
   .map(category => ({ category, threshold: 'BLOCK_MEDIUM_AND_ABOVE' }));
 const noThinking = new Set();   // models that rejected thinkingConfig
@@ -159,9 +152,9 @@ async function chat(req, res, inst, j, ip) {
     const contents = hist.filter(t => t && (t.role === 'user' || t.role === 'model')).map(t => ({ role: t.role, parts: [{ text: clip(t.text, LIM.turnChars) }] }));
     const user = clip(j.user, LIM.userChars).trim(); if (!user) return send(res, 400, { error: { code: 400, message: 'empty' } });
     contents.push({ role: 'user', parts: [{ text: user }] });
-    const gc = { responseMimeType: 'application/json', temperature: 0.95, maxOutputTokens: 260 };
+    const gc = { responseMimeType: 'application/json', temperature: 0.95, maxOutputTokens: 320 };
     if (!noThinking.has(model)) gc.thinkingConfig = { thinkingLevel: 'minimal' };
-    payload = { systemInstruction: { parts: [{ text: persona(j.petName, j.ctx) }] }, contents, generationConfig: gc, safetySettings: SAFETY };
+    payload = { systemInstruction: { parts: [{ text: persona(j.petName, j.ctx, j.mem) }] }, contents, generationConfig: gc, safetySettings: SAFETY };
   }
   const order = [model].concat(TEXT_MODELS.filter(m => m !== model));
   let r = null, best = Infinity, used = model;
