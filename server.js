@@ -1,0 +1,205 @@
+'use strict';
+/*
+ * AI Pet proxy (v1.0.0). Holds the Gemini key(s) server-side so the app ships with none.
+ * Endpoints: GET /v1/ping (warm-up, no Gemini call), POST /v1/chat (text reply), POST /v1/tts (her voice, SSE stream).
+ * Zero dependencies (Node >= 18: global fetch, crypto). State (rate limits, budgets, key health) is in memory only.
+ */
+const http = require('http');
+const crypto = require('crypto');
+const PERSONA = require('./persona.json');
+
+const env = (k, d) => (process.env[k] !== undefined && process.env[k] !== '' ? process.env[k] : d);
+const num = (k, d) => { const v = Number(env(k, d)); return Number.isFinite(v) ? v : d; };
+const PORT = num('PORT', 10000);
+const APP_SECRETS = String(env('APP_SECRETS', env('APP_SECRET', ''))).split(',').map(s => s.trim()).filter(Boolean); // several = old + new builds
+const GEMINI = 'https://generativelanguage.googleapis.com/v1beta/models/';
+const TEXT_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
+const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-3.1-flash-tts-preview'];
+const VOICE = 'Leda';
+const MOODS = ['happy','laughing','shy','surprised','sad','crying','pouty','excited','sleepy','thinking','confused','love','smug','scared','embarrassed','bored'];
+const ACTIONS = ['idle','walk','sit','doze','tea','read','lie','stretch','dance','peek','perch','wave','tease','talk'];
+const TAGS = new Set(['[warmly, playfully]','[cheerfully, playfully]','[shyly, softly]','[surprised, excited]','[sadly, softly]','[sad, quietly]','[pouty, playfully annoyed]',
+  '[excited, upbeat]','[sleepily, softly]','[thoughtfully, gently]','[curious, a little confused]','[sweetly, lovingly]','[smugly, teasing]','[nervously, softly]',
+  '[embarrassed, flustered]','[bored, lazily]','[playfully, teasing]']);
+const TASK_TYPES = env('TASK_TYPES', 'open,alarm,timer,reminder,calendar,call,text,search,maps,music,flashlight_on,flashlight_off,battery');
+const LIM = {
+  bodyBytes: num('MAX_BODY', 24000), userChars: 600, turnChars: 700, turns: 10, ctxChars: 500, ttsChars: 320, audioB64: 200000,
+  chatPerMin: num('CHAT_PER_MIN', 8), chatPerDay: num('CHAT_PER_DAY', 150), ttsPerDay: num('TTS_PER_DAY', 8), checkPerDay: 10,
+  ipPerDay: num('IP_PER_DAY', 600), budgetText: num('BUDGET_TEXT_DAY', 1200), budgetTts: num('BUDGET_TTS_DAY', 30), skewMs: 10 * 60 * 1000,
+};
+
+// ------------------------------------------------------------------ key pool (failover; never exposed)
+const keys = String(env('GEMINI_KEYS', env('GEMINI_KEY', ''))).split(',').map(s => s.trim()).filter(Boolean)
+  .map((k, i) => ({ k, id: 'k' + (i + 1), cool: {}, ok: 0, fail: 0, auth: false, last: 0 }));
+function keyFor(model) {   // first healthy key whose cooldown for this model is over (keys in env order: put paid keys first or last as wanted)
+  const now = Date.now();
+  for (const key of keys) { if (key.auth) continue; if ((key.cool[model] || 0) <= now) return key; }
+  return null;
+}
+function soonest(model) { let b = Infinity; const now = Date.now(); for (const key of keys) if (!key.auth) b = Math.min(b, Math.max(0, (key.cool[model] || 0) - now)); return b === Infinity ? 3600e3 : b; }
+function retryMsOf(body) {
+  const m = /retry in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?/i.exec(body || '') || /"retryDelay":\s*"([\d.]+)s"/.exec(body || '');
+  if (!m) return 0; if (m.length === 2) return Number(m[1]) * 1000;
+  return (Number(m[1] || 0) * 3600 + Number(m[2] || 0) * 60 + Number(m[3] || 0)) * 1000;
+}
+/** calls Gemini with failover across the key pool. Returns {res, key} for a 2xx/4xx-final response, or {quota:true, retryMs} when every key is cooling. */
+async function gemini(model, path, payload, timeoutMs) {
+  for (let hop = 0; hop < keys.length; hop++) {
+    const key = keyFor(model); if (!key) break;
+    const ac = new AbortController(); const t = setTimeout(() => ac.abort(), timeoutMs);
+    let res;
+    try {
+      res = await fetch(GEMINI + model + path, { method: 'POST', headers: { 'content-type': 'application/json', 'x-goog-api-key': key.k }, body: JSON.stringify(payload), signal: ac.signal });
+    } catch (e) { clearTimeout(t); key.fail++; key.cool[model] = Date.now() + 5000; continue; }
+    if (res.ok) { key.ok++; key.last = Date.now(); res._clear = () => clearTimeout(t); return { res, key }; }
+    clearTimeout(t);
+    const body = await res.text().catch(() => '');
+    key.fail++; log('upstream', model, key.id, res.status);
+    if (res.status === 429 || body.includes('RESOURCE_EXHAUSTED')) {
+      const day = /PerDay|per day/i.test(body); const ms = retryMsOf(body);
+      key.cool[model] = Date.now() + (day ? Math.max(ms, 3600e3) : Math.max(ms + 1500, 8000)); continue;
+    }
+    if (res.status === 401 || res.status === 403 || (res.status === 400 && /API key|API_KEY_INVALID/i.test(body))) { key.auth = true; continue; }   // bad / revoked key: skip until restart (env edit restarts)
+    if (res.status >= 500) { key.cool[model] = Date.now() + 4000; continue; }
+    return { status: res.status, body };   // 400 / 404: request or model problem, not the key's fault
+  }
+  return { quota: true, retryMs: soonest(model) };
+}
+
+// ------------------------------------------------------------------ limits (in memory; reset on restart / at UTC midnight)
+let day = new Date().toISOString().slice(0, 10);
+let budget = { text: 0, tts: 0 };
+const perInstall = new Map(), perIp = new Map();
+function rollDay() { const d = new Date().toISOString().slice(0, 10); if (d !== day) { day = d; budget = { text: 0, tts: 0 }; perInstall.clear(); perIp.clear(); } }
+function msToMidnight() { const n = new Date(); return Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() + 1) - n.getTime(); }
+function bucket(map, id) { let b = map.get(id); if (!b) { b = { chat: 0, tts: 0, check: 0, min: [], n: 0 }; map.set(id, b); } return b; }
+
+// ------------------------------------------------------------------ helpers
+const send = (res, code, obj, extra) => { res.writeHead(code, Object.assign({ 'content-type': 'application/json', 'cache-control': 'no-store' }, extra || {})); res.end(JSON.stringify(obj)); };
+/** a 429 shaped like Gemini's own, so the app's existing quota handling ("brain resting" / "voice resting") just works */
+function tooMany(res, why, ms, perDay) {
+  const s = Math.max(1, Math.ceil(ms / 1000));
+  send(res, 429, { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: `${why}. Please retry in ${s}s.${perDay ? ' (PerDay)' : ''}` }, reason: why }, { 'retry-after': String(s) });
+}
+function readBody(req, max) {
+  return new Promise((resolve, reject) => {
+    let n = 0; const parts = [];
+    req.on('data', c => { n += c.length; if (n > max) { reject(Object.assign(new Error('too big'), { code: 413 })); req.destroy(); } else parts.push(c); });
+    req.on('end', () => resolve(Buffer.concat(parts))); req.on('error', reject);
+  });
+}
+function verify(req, path, raw) {   // HMAC(app secret, install \n ts \n path \n sha256(body)). Not strong security: the secret ships inside the APK.
+  const inst = String(req.headers['x-install'] || ''), ts = Number(req.headers['x-ts'] || 0), sig = String(req.headers['x-sig'] || '');
+  if (!/^[a-f0-9-]{16,64}$/i.test(inst)) return null;
+  if (!ts || Math.abs(Date.now() - ts) > LIM.skewMs) return null;
+  const msg = inst + '\n' + ts + '\n' + path + '\n' + crypto.createHash('sha256').update(raw).digest('hex');
+  for (const s of APP_SECRETS) {
+    const want = crypto.createHmac('sha256', s).update(msg).digest('hex');
+    if (want.length === sig.length && crypto.timingSafeEqual(Buffer.from(want), Buffer.from(sig))) return inst;
+  }
+  return null;
+}
+const clip = (s, n) => String(s == null ? '' : s).slice(0, n);
+function persona(petName, ctx) {
+  const nm = clip(petName, 24).replace(/[^\p{L}\p{N} '\-]/gu, '').trim();
+  const name = nm ? `Your name is ${nm}; your Master gave you that name and you love it. If he asks who or what you are, say you are ${nm} and that you are his (for example: I'm ${nm}... and I'm yours, Master.). ` : '';
+  let p = PERSONA.head + name + PERSONA.tail.replace('%TASK_TYPES%', TASK_TYPES);
+  const c = clip(ctx, LIM.ctxChars).replace(/[\r\n]+/g, ' ').trim();
+  if (c) p += ' Background facts (use only if relevant): ' + c;
+  return p;
+}
+const SAFETY = ['HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_DANGEROUS_CONTENT']
+  .map(category => ({ category, threshold: 'BLOCK_MEDIUM_AND_ABOVE' }));
+const noThinking = new Set();   // models that rejected thinkingConfig
+
+// ------------------------------------------------------------------ endpoints
+async function chat(req, res, inst, j, ip) {
+  const b = bucket(perInstall, inst), now = Date.now();
+  const mode = j.mode === 'check' ? 'check' : 'chat';
+  if (mode === 'chat') {
+    b.min = b.min.filter(t => now - t < 60000);
+    if (b.min.length >= LIM.chatPerMin) return tooMany(res, 'install rate limit', 60000 - (now - b.min[0]), false);
+    if (b.chat >= LIM.chatPerDay) return tooMany(res, 'install daily limit', msToMidnight(), true);
+  } else if (b.check >= LIM.checkPerDay) return tooMany(res, 'install daily limit', msToMidnight(), true);
+  if (budget.text >= LIM.budgetText) return tooMany(res, 'daily budget', msToMidnight(), true);
+  const model = TEXT_MODELS.includes(j.model) ? j.model : TEXT_MODELS[0];
+  let payload;
+  if (mode === 'check') {   // tag guard: does the start of her audio contain the style-tag words? fixed prompt, small audio only
+    const audio = String(j.audio || ''); if (!audio || audio.length > LIM.audioB64 || !/^[A-Za-z0-9+/=]+$/.test(audio)) return send(res, 400, { error: { code: 400, message: 'bad audio' } });
+    payload = { contents: [{ parts: [{ text: 'Transcribe this audio verbatim. Output only the spoken words, nothing else.' }, { inline_data: { mime_type: 'audio/wav', data: audio } }] }],
+      generationConfig: { temperature: 0, maxOutputTokens: 60 } };
+  } else {
+    const hist = Array.isArray(j.history) ? j.history.slice(-LIM.turns) : [];
+    const contents = hist.filter(t => t && (t.role === 'user' || t.role === 'model')).map(t => ({ role: t.role, parts: [{ text: clip(t.text, LIM.turnChars) }] }));
+    const user = clip(j.user, LIM.userChars).trim(); if (!user) return send(res, 400, { error: { code: 400, message: 'empty' } });
+    contents.push({ role: 'user', parts: [{ text: user }] });
+    const gc = { responseMimeType: 'application/json', temperature: 0.95, maxOutputTokens: 260 };
+    if (!noThinking.has(model)) gc.thinkingConfig = { thinkingLevel: 'minimal' };
+    payload = { systemInstruction: { parts: [{ text: persona(j.petName, j.ctx) }] }, contents, generationConfig: gc, safetySettings: SAFETY };
+  }
+  const order = [model].concat(TEXT_MODELS.filter(m => m !== model));
+  let r = null, best = Infinity, used = model;
+  for (const m of order) {   // a cooling / overloaded model moves to the next allowed one at once
+    used = m;
+    if (mode === 'chat') { if (noThinking.has(m)) delete payload.generationConfig.thinkingConfig; else payload.generationConfig.thinkingConfig = { thinkingLevel: 'minimal' }; }
+    let x = await gemini(m, ':generateContent', payload, 15000);
+    if (x.status === 400 && payload.generationConfig.thinkingConfig && /think/i.test(x.body || '')) {
+      noThinking.add(m); delete payload.generationConfig.thinkingConfig; x = await gemini(m, ':generateContent', payload, 15000);
+    }
+    if (x.quota) { best = Math.min(best, x.retryMs); continue; }
+    if (x.status === 404) continue;
+    r = x; break;
+  }
+  if (!r) return tooMany(res, 'model quota', best === Infinity ? 60000 : best, best > 600000 && best !== Infinity);
+  if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error' } });
+  const text = await r.res.text(); r.res._clear();
+  budget.text++; if (mode === 'chat') { b.chat++; b.min.push(now); } else b.check++;
+  log('chat', mode, used, r.key.id);
+  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(text);
+}
+
+async function tts(req, res, inst, j) {
+  const b = bucket(perInstall, inst);
+  if (b.tts >= LIM.ttsPerDay) return tooMany(res, 'install voice limit', msToMidnight(), true);
+  if (budget.tts >= LIM.budgetTts) return tooMany(res, 'daily voice budget', msToMidnight(), true);
+  const text = clip(j.text, LIM.ttsChars).replace(/[\[\]<>]/g, ' ').trim(); if (!text) return send(res, 400, { error: { code: 400, message: 'empty' } });
+  const tag = TAGS.has(j.tag) ? j.tag : '[playfully, teasing]';
+  const models = TTS_MODELS.includes(j.model) ? [j.model].concat(TTS_MODELS.filter(m => m !== j.model)) : TTS_MODELS;
+  const payload = { contents: [{ parts: [{ text: tag + ' ' + text }] }],
+    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE } } } } };
+  let r = null, model = null, best = Infinity;
+  for (const m of models) { const x = await gemini(m, ':streamGenerateContent?alt=sse', payload, 30000); if (x.quota) { best = Math.min(best, x.retryMs); continue; } r = x; model = m; break; }
+  if (!r) return tooMany(res, 'voice quota', best, best > 600000);
+  if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error' } });
+  budget.tts++; b.tts++;
+  log('tts', model, r.key.id);
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-tts-model': model });
+  try { for await (const chunk of r.res.body) res.write(chunk); } catch (e) { /* client went away or upstream cut */ }
+  r.res._clear(); res.end();
+}
+
+function log(...a) { console.log(new Date().toISOString(), ...a); }   // never logs keys, bodies, user text or install ids
+
+const server = http.createServer(async (req, res) => {
+  try {
+    rollDay();
+    const url = new URL(req.url, 'http://x'); const path = url.pathname;
+    if (req.method === 'GET' && (path === '/' || path === '/v1/ping' || path === '/healthz')) {
+      return send(res, 200, { ok: true, service: 'aipet-proxy', v: 1, keys: keys.filter(k => !k.auth).length > 0 });
+    }
+    if (req.method !== 'POST' || (path !== '/v1/chat' && path !== '/v1/tts')) return send(res, 404, { error: { code: 404, message: 'not found' } });
+    if (!keys.length || !APP_SECRETS.length) return send(res, 503, { error: { code: 503, message: 'not configured' } });
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+    const ipb = bucket(perIp, ip); if (++ipb.n > LIM.ipPerDay) return tooMany(res, 'network daily limit', msToMidnight(), true);
+    let raw; try { raw = await readBody(req, LIM.bodyBytes + (path === '/v1/chat' ? LIM.audioB64 : 0)); } catch (e) { return send(res, 413, { error: { code: 413, message: 'too large' } }); }
+    const inst = verify(req, path, raw); if (!inst) return send(res, 401, { error: { code: 401, message: 'unsigned' } });
+    let j; try { j = JSON.parse(raw.toString('utf8')); } catch (e) { return send(res, 400, { error: { code: 400, message: 'bad json' } }); }
+    if (path === '/v1/chat') return await chat(req, res, inst, j, ip);
+    return await tts(req, res, inst, j);
+  } catch (e) {
+    log('error', e && e.name);
+    if (!res.headersSent) send(res, 500, { error: { code: 500, message: 'server error' } }); else res.end();
+  }
+});
+server.listen(PORT, () => log('aipet-proxy listening', PORT, 'keys', keys.length, 'secrets', APP_SECRETS.length));
+setInterval(() => { rollDay(); log('stats', JSON.stringify({ day, budget, installs: perInstall.size, keys: keys.map(k => ({ id: k.id, ok: k.ok, fail: k.fail, auth: k.auth, cooling: Object.keys(k.cool).filter(m => k.cool[m] > Date.now()) })) })); }, 30 * 60 * 1000).unref();

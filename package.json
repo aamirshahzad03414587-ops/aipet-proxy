@@ -1,0 +1,2 @@
+{ "name": "aipet-proxy", "version": "1.0.0", "private": true, "description": "Tiny Gemini proxy for the AI Pet Android app (no keys in the app)", "main": "server.js",
+  "engines": { "node": ">=20" }, "scripts": { "start": "node server.js" }, "license": "UNLICENSED" }
