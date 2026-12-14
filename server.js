@@ -271,6 +271,7 @@ const server = http.createServer(async (req, res) => {
   try {
     rollDay();
     const url = new URL(req.url, 'http://x'); const path = url.pathname;
+    if (path === '/v1/ping' || (path !== '/healthz' && path !== '/' && !req.headers['x-keepalive'])) lastAppAt = Date.now();   // the app's warm-up ping and real requests keep her awake
     if (req.method === 'GET' && (path === '/' || path === '/v1/ping' || path === '/healthz')) {
       return send(res, 200, { ok: true, service: 'aipet-proxy', v: 2, billing: billing.configured(), keys: keys.filter(k => !k.auth).length > 0 });
     }
@@ -315,7 +316,14 @@ const server = http.createServer(async (req, res) => {
 // v1.0.1 keep warm: the free host sleeps after 15 min without inbound traffic (a cold start costs 16-60 s on her first reply).
 // It pings its own public URL every 10 min (goes through Render's edge = inbound traffic). A GitHub Actions cron is the backup waker.
 const SELF = env('KEEPALIVE_URL', env('RENDER_EXTERNAL_URL', ''));
-if (SELF && env('KEEPALIVE', '1') === '1') setInterval(() => { fetch(SELF.replace(/\/$/, '') + '/healthz', { signal: AbortSignal.timeout(20000) }).catch(() => {}); }, num('KEEPALIVE_MIN', 10) * 60 * 1000).unref();
+// Render's 750 free instance hours per month are shared by EVERY free service in the workspace, so by default it stays awake only for
+// KEEPALIVE_IDLE_H hours after the last app request (0 = always awake). The app also wakes it when it opens / the phone is unlocked.
+let lastAppAt = Date.now();
+const IDLE_H = num('KEEPALIVE_IDLE_H', 8);
+if (SELF && env('KEEPALIVE', '1') === '1') setInterval(() => {
+  if (IDLE_H > 0 && Date.now() - lastAppAt > IDLE_H * 3600e3) return;   // nobody used her for hours: let the host sleep (saves free hours)
+  fetch(SELF.replace(/\/$/, '') + '/healthz', { headers: { 'x-keepalive': '1' }, signal: AbortSignal.timeout(20000) }).catch(() => {});
+}, num('KEEPALIVE_MIN', 10) * 60 * 1000).unref();
 module.exports = { sanitize, speakOf };
 if (require.main !== module) { /* imported by tests */ } else
 server.listen(PORT, () => log('aipet-proxy listening', PORT, 'keys', keys.length, 'secrets', APP_SECRETS.length));
