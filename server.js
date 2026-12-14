@@ -125,6 +125,24 @@ const SAFETY = ['HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_HARASSMENT', '
   .map(category => ({ category, threshold: 'BLOCK_MEDIUM_AND_ABOVE' }));
 const noThinking = new Set();   // models that rejected thinkingConfig
 
+// v1.0.1 tail latency: the text model sometimes takes 5-9 s instead of ~1-2 s for the same request. If no answer after HEDGE_MS a second,
+// identical request starts and whichever answers first wins (costs one extra text call only on slow replies; HEDGE_MS=0 turns it off).
+async function hedged(m, payload, ms) {
+  const H = num('HEDGE_MS', 2500); const a = gemini(m, ':generateContent', payload, ms);
+  if (H <= 0) return a;
+  const first = await Promise.race([a.then(x => ({ x })), new Promise(r => setTimeout(() => r(null), H))]);
+  if (first) return first.x;
+  const b = gemini(m, ':generateContent', JSON.parse(JSON.stringify(payload)), ms);
+  const okd = p => p.then(x => (x && x.res && x.res.ok ? x : Promise.reject(x)));
+  let win, w;
+  try { win = await Promise.any([okd(a).then(x => (w = 'first', x)), okd(b).then(x => (w = 'hedge', x))]); }
+  catch (e) { return (await a); }   // neither answered well: the first one's result (error / quota) as before
+  const loser = w === 'first' ? b : a;
+  loser.then(x => { if (x && x.res && x !== win) { try { x.res._clear(); x.res.body && x.res.body.cancel().catch(() => {}); } catch (e2) {} } }).catch(() => {});
+  log('hedge', m, w);
+  return win;
+}
+
 // ------------------------------------------------------------------ endpoints
 async function chat(req, res, inst, j, ip) { const r = await chatText(res, inst, j); if (!r) return; res.writeHead(200, Object.assign({ 'content-type': 'application/json', 'cache-control': 'no-store' }, r.hdr)); res.end(r.text); }
 /** the text step shared by /v1/chat and /v1/talk: answers errors itself (returns null) or returns {text, hdr} */
@@ -163,7 +181,7 @@ async function chatText(res, inst, j) {
   for (const m of order) {   // a cooling / overloaded model moves to the next allowed one at once
     used = m;
     if (mode === 'chat') { if (noThinking.has(m)) delete payload.generationConfig.thinkingConfig; else payload.generationConfig.thinkingConfig = { thinkingLevel: 'minimal' }; }
-    let x = await gemini(m, ':generateContent', payload, 15000);
+    let x = mode === 'chat' ? await hedged(m, payload, 15000) : await gemini(m, ':generateContent', payload, 15000);
     if (x.status === 400 && payload.generationConfig.thinkingConfig && /think/i.test(x.body || '')) {
       noThinking.add(m); delete payload.generationConfig.thinkingConfig; x = await gemini(m, ':generateContent', payload, 15000);
     }
