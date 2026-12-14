@@ -8,6 +8,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const PERSONA2 = require('./persona.js');
+const PERSONA_CAT = require('./persona_cat.js');   // v1.1: character 'cat' (missing/unknown = the girl, so v1.0.x apps are unchanged)
 const billing = require('./billing');
 
 const env = (k, d) => (process.env[k] !== undefined && process.env[k] !== '' ? process.env[k] : d);
@@ -17,7 +18,12 @@ const APP_SECRETS = String(env('APP_SECRETS', env('APP_SECRET', ''))).split(',')
 const GEMINI = 'https://generativelanguage.googleapis.com/v1beta/models/';
 const TEXT_MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
 const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts', 'gemini-3.1-flash-tts-preview'];
-const VOICE = 'Leda';
+const VOICE = 'Leda';   // the girl: never change
+const CAT_VOICE = 'Zephyr';
+const CAT_STYLE = 'in a cute, bubbly, cartoon-cat voice, ';   // 'kitten-like' tripped the TTS safety filter on shy lines   // fixed voice style for every cat line (bundled lines use the same)
+const isCat = j => j && j.character === 'cat';
+/** the cat's tag for a girl mood tag: '[warmly, playfully]' -> '[in a cute, bubbly, kitten-like voice, warmly, playfully]' */
+function catTag(tag) { return '[' + CAT_STYLE + tag.slice(1); }
 const MOODS = ['happy','laughing','shy','surprised','sad','crying','pouty','excited','sleepy','thinking','confused','love','smug','scared','embarrassed','bored'];
 const ACTIONS = ['idle','walk','sit','doze','tea','read','lie','stretch','dance','peek','perch','wave','tease','talk'];
 const TAGS = new Set(['[warmly, playfully]','[cheerfully, playfully]','[shyly, softly]','[surprised, excited]','[sadly, softly]','[sad, quietly]','[pouty, playfully annoyed]',
@@ -120,7 +126,7 @@ function verify(req, path, raw) {   // HMAC(app secret, install \n ts \n path \n
   return null;
 }
 const clip = (s, n) => String(s == null ? '' : s).slice(0, n);
-function persona(petName, ctx, mem) { return PERSONA2.build(petName, ctx, mem); }
+function persona(petName, ctx, mem, j) { return (isCat(j) ? PERSONA_CAT : PERSONA2).build(petName, ctx, mem); }
 const SAFETY = ['HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_HARASSMENT', 'HARM_CATEGORY_HATE_SPEECH', 'HARM_CATEGORY_DANGEROUS_CONTENT']
   .map(category => ({ category, threshold: 'BLOCK_MEDIUM_AND_ABOVE' }));
 const noThinking = new Set();   // models that rejected thinkingConfig
@@ -174,7 +180,7 @@ async function chatText(res, inst, j) {
     contents.push({ role: 'user', parts: [{ text: user }] });
     const gc = { responseMimeType: 'application/json', temperature: 0.95, maxOutputTokens: 320 };
     if (!noThinking.has(model)) gc.thinkingConfig = { thinkingLevel: 'minimal' };
-    payload = { systemInstruction: { parts: [{ text: persona(j.petName, j.ctx, j.mem) }] }, contents, generationConfig: gc, safetySettings: SAFETY };
+    payload = { systemInstruction: { parts: [{ text: persona(j.petName, j.ctx, j.mem, j) }] }, contents, generationConfig: gc, safetySettings: SAFETY };
   }
   const order = [model].concat(TEXT_MODELS.filter(m => m !== model));
   let r = null, best = Infinity, used = model;
@@ -216,16 +222,16 @@ async function ttsOpen(inst, j) {
   else return { err: res => limit(res, 'voice_limit', e), code: 429, reason: 'voice_limit', retryMs: msToMidnight() };
   if (budget.tts >= LIM.budgetTts) return { err: res => tooMany(res, 'daily voice budget', msToMidnight(), true), code: 429, reason: 'daily voice budget', retryMs: msToMidnight(), perDay: true };
   const text = clip(j.text, LIM.ttsChars).replace(/[\[\]<>]/g, ' ').trim(); if (!text) return { err: res => send(res, 400, { error: { code: 400, message: 'empty' } }), code: 400, reason: 'empty' };
-  const tag = TAGS.has(j.tag) ? j.tag : '[playfully, teasing]';
+  let tag = TAGS.has(j.tag) ? j.tag : '[playfully, teasing]'; const cat = isCat(j); if (cat) tag = catTag(tag);
   const models = TTS_MODELS.includes(j.model) ? [j.model].concat(TTS_MODELS.filter(m => m !== j.model)) : TTS_MODELS;
   const payload = { contents: [{ parts: [{ text: tag + ' ' + text }] }],
-    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE } } } } };
+    generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: cat ? CAT_VOICE : VOICE } } } } };
   let r = null, model = null, best = Infinity;
   for (const m of models) { const x = await gemini(m, ':streamGenerateContent?alt=sse', payload, 30000); if (x.quota) { best = Math.min(best, x.retryMs); continue; } r = x; model = m; break; }
   if (!r) return { err: res => tooMany(res, 'voice quota', best, best > 600000), code: 429, reason: 'voice quota', retryMs: best, perDay: best > 600000 };
   if (r.status) return { err: res => send(res, r.status, { error: { code: r.status, message: 'upstream error', status: r.why || '' } }), code: r.status, reason: 'upstream ' + (r.why || '') };
   budget.tts++; b.tts++; if (voicePay === 'paid') b.paidVoiceUsed = true; usave(inst);
-  log('tts', model, r.key.id);
+  log('tts', model, r.key.id, cat ? 'cat' : 'girl');
   return { r, model };
 }
 
@@ -276,7 +282,7 @@ async function talk(req, res, inst, j) {
   const sp = j.voice === false ? null : speakOf(c.text, j.badTags);
   if (!sp) { res.end('event: tts_error\ndata: {"code":204,"reason":"no_voice_needed"}\n\n'); return; }
   const tText = Date.now() - t0;
-  const o = await ttsOpen(inst, { model: j.ttsModel, text: sp.speak, tag: sp.tag });
+  const o = await ttsOpen(inst, { model: j.ttsModel, text: sp.speak, tag: sp.tag, character: j.character });
   if (o.err) { res.end('event: tts_error\ndata: ' + JSON.stringify({ code: o.code, reason: o.reason, retryMs: Math.round(o.retryMs || 0), perDay: !!o.perDay }) + '\n\n'); return; }
   res.write('event: tts\ndata: ' + JSON.stringify({ model: o.model, textMs: tText }) + '\n\n');
   try { for await (const chunk of o.r.res.body) res.write(chunk); } catch (e) { /* client went away or upstream cut */ }
@@ -342,7 +348,7 @@ if (SELF && env('KEEPALIVE', '1') === '1') setInterval(() => {
   if (IDLE_H > 0 && Date.now() - lastAppAt > IDLE_H * 3600e3) return;   // nobody used her for hours: let the host sleep (saves free hours)
   fetch(SELF.replace(/\/$/, '') + '/healthz', { headers: { 'x-keepalive': '1' }, signal: AbortSignal.timeout(20000) }).catch(() => {});
 }, num('KEEPALIVE_MIN', 10) * 60 * 1000).unref();
-module.exports = { sanitize, speakOf };
+module.exports = { sanitize, speakOf, catTag, persona };
 if (require.main !== module) { /* imported by tests */ } else
 server.listen(PORT, () => log('aipet-proxy listening', PORT, 'keys', keys.length, 'secrets', APP_SECRETS.length));
 setInterval(() => { rollDay(); log('stats', JSON.stringify({ day, budget, installs: perInstall.size, keys: keys.map(k => ({ id: k.id, ok: k.ok, fail: k.fail, auth: k.auth, cooling: Object.keys(k.cool).filter(m => k.cool[m] > Date.now()) })) })); }, 30 * 60 * 1000).unref();
