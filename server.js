@@ -1,6 +1,6 @@
 'use strict';
 /*
- * AI Pet proxy (v1.0.0). Holds the Gemini key(s) server-side so the app ships with none.
+ * AI Pet proxy (v1.0.1: + POST /v1/talk = text and voice in one round trip; self keep-alive). Holds the Gemini key(s) server-side so the app ships with none.
  * Endpoints: GET /v1/ping (warm-up, no Gemini call), POST /v1/chat (text reply), POST /v1/tts (her voice, SSE stream),
  * POST /v1/report (user reports an AI reply; logged only).
  * Zero dependencies (Node >= 18: global fetch, crypto). State (rate limits, budgets, key health) is in memory only.
@@ -126,7 +126,9 @@ const SAFETY = ['HARM_CATEGORY_SEXUALLY_EXPLICIT', 'HARM_CATEGORY_HARASSMENT', '
 const noThinking = new Set();   // models that rejected thinkingConfig
 
 // ------------------------------------------------------------------ endpoints
-async function chat(req, res, inst, j, ip) {
+async function chat(req, res, inst, j, ip) { const r = await chatText(res, inst, j); if (!r) return; res.writeHead(200, Object.assign({ 'content-type': 'application/json', 'cache-control': 'no-store' }, r.hdr)); res.end(r.text); }
+/** the text step shared by /v1/chat and /v1/talk: answers errors itself (returns null) or returns {text, hdr} */
+async function chatText(res, inst, j) {
   const b = await ubucket(inst), now = Date.now();
   const mode = j.mode === 'check' ? 'check' : 'chat';
   let pay = 'free', e = null;
@@ -174,34 +176,93 @@ async function chat(req, res, inst, j, ip) {
   const text = await r.res.text(); r.res._clear();
   budget.text++; if (mode === 'chat') { b.chat++; b.min.push(now); } else b.check++;
   if (pay === 'bonus') { b.bonus--; b.paidAt = now; b.paidVoiceUsed = false; } else if (pay === 'heart') { e.hearts = Math.max(0, e.hearts - 1); await billing.saveEnt(inst, e); b.paidAt = now; b.paidVoiceUsed = false; }
-  usave(inst); res.setHeader('x-pay', pay); if (e) res.setHeader('x-hearts', String(e.hearts || 0));
+  usave(inst); const hdr = { 'x-pay': pay }; if (e) hdr['x-hearts'] = String(e.hearts || 0);
   log('chat', mode, used, r.key.id);
-  res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(text);
+  return { text, hdr };
 }
 
 async function tts(req, res, inst, j) {
+  const o = await ttsOpen(inst, j); if (o.err) return o.err(res);
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-tts-model': o.model });
+  try { for await (const chunk of o.r.res.body) res.write(chunk); } catch (e) { /* client went away or upstream cut */ }
+  o.r.res._clear(); res.end();
+}
+/** limits + upstream TTS stream open. Returns {r, model} or {err: res => ..., code, reason, retryMs} */
+async function ttsOpen(inst, j) {
   const b = await ubucket(inst); const now = Date.now();
   const e = await billing.ent(inst);
   let voicePay = 'free';
   if (billing.premium(e)) voicePay = 'premium';
   else if (b.tts < LIM.freeVoice) voicePay = 'free';
   else if (b.paidAt && now - b.paidAt < 120000 && !b.paidVoiceUsed) voicePay = 'paid';   // a reply paid with a heart or an ad reward also gets her voice
-  else return limit(res, 'voice_limit', e);
-  if (budget.tts >= LIM.budgetTts) return tooMany(res, 'daily voice budget', msToMidnight(), true);
-  const text = clip(j.text, LIM.ttsChars).replace(/[\[\]<>]/g, ' ').trim(); if (!text) return send(res, 400, { error: { code: 400, message: 'empty' } });
+  else return { err: res => limit(res, 'voice_limit', e), code: 429, reason: 'voice_limit', retryMs: msToMidnight() };
+  if (budget.tts >= LIM.budgetTts) return { err: res => tooMany(res, 'daily voice budget', msToMidnight(), true), code: 429, reason: 'daily voice budget', retryMs: msToMidnight(), perDay: true };
+  const text = clip(j.text, LIM.ttsChars).replace(/[\[\]<>]/g, ' ').trim(); if (!text) return { err: res => send(res, 400, { error: { code: 400, message: 'empty' } }), code: 400, reason: 'empty' };
   const tag = TAGS.has(j.tag) ? j.tag : '[playfully, teasing]';
   const models = TTS_MODELS.includes(j.model) ? [j.model].concat(TTS_MODELS.filter(m => m !== j.model)) : TTS_MODELS;
   const payload = { contents: [{ parts: [{ text: tag + ' ' + text }] }],
     generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: VOICE } } } } };
   let r = null, model = null, best = Infinity;
   for (const m of models) { const x = await gemini(m, ':streamGenerateContent?alt=sse', payload, 30000); if (x.quota) { best = Math.min(best, x.retryMs); continue; } r = x; model = m; break; }
-  if (!r) return tooMany(res, 'voice quota', best, best > 600000);
-  if (r.status) return send(res, r.status, { error: { code: r.status, message: 'upstream error', status: r.why || '' } });
+  if (!r) return { err: res => tooMany(res, 'voice quota', best, best > 600000), code: 429, reason: 'voice quota', retryMs: best, perDay: best > 600000 };
+  if (r.status) return { err: res => send(res, r.status, { error: { code: r.status, message: 'upstream error', status: r.why || '' } }), code: r.status, reason: 'upstream ' + (r.why || '') };
   budget.tts++; b.tts++; if (voicePay === 'paid') b.paidVoiceUsed = true; usave(inst);
   log('tts', model, r.key.id);
-  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-tts-model': model });
-  try { for await (const chunk of r.res.body) res.write(chunk); } catch (e) { /* client went away or upstream cut */ }
-  r.res._clear(); res.end();
+  return { r, model };
+}
+
+// ------------------------------------------------------------------ v1.0.1 /v1/talk: text + voice in ONE round trip
+// Response (text/event-stream):  "event: text" + the exact /v1/chat body (one line), then Gemini's own TTS SSE "data:" lines as they arrive,
+// or "event: tts_error" {code, reason, retryMs, perDay} when there is no voice for this reply (the app shows/plays its fallback).
+// The voice text is the reply run through the SAME hygiene as the app (sanitize below mirrors ChatCore.sanitize, checked by test_sanitize.js).
+const TAG_OF = { happy: '[warmly, playfully]', laughing: '[cheerfully, playfully]', shy: '[shyly, softly]', surprised: '[surprised, excited]', sad: '[sadly, softly]', crying: '[sad, quietly]',
+  pouty: '[pouty, playfully annoyed]', excited: '[excited, upbeat]', sleepy: '[sleepily, softly]', thinking: '[thoughtfully, gently]', confused: '[curious, a little confused]',
+  love: '[sweetly, lovingly]', smug: '[smugly, teasing]', scared: '[nervously, softly]', embarrassed: '[embarrassed, flustered]', bored: '[bored, lazily]' };
+const SAFE_TAG = '[playfully, teasing]';
+const RX_ACT = /\*[^*]*\*|\([^)]*\)|\[[^\]]*\]|<[^>]*>/gu;
+const RX_EMOJI = /[\p{So}\p{Cs}\u200d\ufe0f\u2600-\u27bf]/gu;
+const RX_SOUNDS = /(?<![A-Za-z0-9_'])(?:(?:he|ha|hi|ho|teh)(?:[-\s]?(?:he|ha|hi|ho))+|he+h?e+|ha+h+a*|hi+hi+|tee-?hee+|mwa+h+|mu+ah+|mmwa+h*|smooch(?:es)?|hm+p?h*|mm+h*|mhm+|u+m+|u+h+m*|a+w+|oo+h+|a+h+m|ugh+|hmph+)(?![A-Za-z0-9_'])/giu;
+const RX_STANDALONE = /(^|[.!?…,;:\-]\s*)(?:yaw+n+s?|giggles?|giggling|chuckles?|sighs?|kisses|kiss|laughs?|smiles?|blushes|winks?)\s*(?=[.!?…,;:\-]|$)/giu;
+function sanitize(s) {
+  if (s == null) return '';
+  s = String(s).replace(RX_ACT, ' ').replace(RX_EMOJI, '').replace(RX_STANDALONE, '$1 ').replace(RX_SOUNDS, ' ');
+  s = s.replace(/[*_~#]/g, ' ');
+  s = s.replace(/\s+([,.!?;:…])/g, '$1').replace(/([,;:])\s*([.!?])/g, '$2').replace(/^[\s,.;:!?…\-]+/, '').replace(/([,.!?;:])\s*(?:[,;:]\s*)+/g, '$1 ');
+  s = s.replace(/\s+/g, ' ').trim();
+  s = s.replace(/([!?])\s*\.+/g, '$1').replace(/(?<!\.)\.\.(?!\.)/g, '.');
+  let o = '', up = true;
+  for (const ch of s) { const L = /\p{L}/u.test(ch); o += up && L ? ch.toUpperCase() : ch; if (L || /\p{Nd}/u.test(ch)) up = false; if ('.!?…'.includes(ch)) up = true; }
+  return o;
+}
+/** what the app would speak for this /v1/chat body (null = nothing to speak: blocked, empty, or a phone task the app performs instead) */
+function speakOf(body, badTags) {
+  try {
+    const parts = JSON.parse(body).candidates[0].content.parts; let raw = null;
+    for (const p of parts) { if (p.thought) continue; if (p.text) { raw = p.text; break; } }
+    if (!raw) return null;
+    let reply = null, mood = 'happy', task = null;
+    try { const x = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1)); reply = x.reply || ''; mood = MOODS.includes(String(x.mood).toLowerCase()) ? String(x.mood).toLowerCase() : 'happy'; task = x.task || null; }
+    catch (e) { const m = /"reply"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(raw); if (m) { reply = m[1].replace(/\\n/g, ' ').replace(/\\"/g, '"'); const mo = /"mood"\s*:\s*"(\w+)"/.exec(raw); if (mo && MOODS.includes(mo[1].toLowerCase())) mood = mo[1].toLowerCase(); } else if (raw.indexOf('{') < 0) reply = raw; }
+    if (task && typeof task === 'object' && task.type && task.type !== 'battery') return null;
+    let speak = sanitize(reply); if (!speak) return null;
+    if (speak.length > 300) { const cut = speak.lastIndexOf('.', 300); speak = speak.slice(0, cut > 60 ? cut + 1 : 300); }
+    let tag = TAG_OF[mood] || SAFE_TAG; if (Array.isArray(badTags) && badTags.includes(tag)) tag = SAFE_TAG;
+    return { speak, tag };
+  } catch (e) { return null; }
+}
+async function talk(req, res, inst, j) {
+  const t0 = Date.now();
+  const c = await chatText(res, inst, Object.assign({}, j, { mode: 'chat' })); if (!c) return;   // text failed: answered exactly like /v1/chat
+  res.writeHead(200, Object.assign({ 'content-type': 'text/event-stream', 'cache-control': 'no-store', 'x-accel-buffering': 'no' }, c.hdr));
+  res.write('event: text\ndata: ' + c.text.replace(/\r?\n/g, ' ') + '\n\n');
+  const sp = j.voice === false ? null : speakOf(c.text, j.badTags);
+  if (!sp) { res.end('event: tts_error\ndata: {"code":204,"reason":"no_voice_needed"}\n\n'); return; }
+  const tText = Date.now() - t0;
+  const o = await ttsOpen(inst, { model: j.ttsModel, text: sp.speak, tag: sp.tag });
+  if (o.err) { res.end('event: tts_error\ndata: ' + JSON.stringify({ code: o.code, reason: o.reason, retryMs: Math.round(o.retryMs || 0), perDay: !!o.perDay }) + '\n\n'); return; }
+  res.write('event: tts\ndata: ' + JSON.stringify({ model: o.model, textMs: tText }) + '\n\n');
+  try { for await (const chunk of o.r.res.body) res.write(chunk); } catch (e) { /* client went away or upstream cut */ }
+  o.r.res._clear(); res.end();
 }
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }   // never logs keys, bodies, user text or install ids
@@ -224,7 +285,7 @@ const server = http.createServer(async (req, res) => {
       try { await billing.rtdn(JSON.parse(raw.toString('utf8'))); } catch (e) { log('rtdn error', e && e.message); }
       return send(res, 200, { ok: true });   // always ack so Pub/Sub does not retry forever
     }
-    if (req.method !== 'POST' || !['/v1/chat', '/v1/tts', '/v1/report', '/v1/verify', '/v1/me', '/v1/reward'].includes(path)) return send(res, 404, { error: { code: 404, message: 'not found' } });
+    if (req.method !== 'POST' || !['/v1/chat', '/v1/talk', '/v1/tts', '/v1/report', '/v1/verify', '/v1/me', '/v1/reward'].includes(path)) return send(res, 404, { error: { code: 404, message: 'not found' } });
     if (!keys.length || !APP_SECRETS.length) return send(res, 503, { error: { code: 503, message: 'not configured' } });
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
     const ipb = bucket(perIp, ip); if (++ipb.n > LIM.ipPerDay) return tooMany(res, 'network daily limit', msToMidnight(), true);
@@ -232,6 +293,7 @@ const server = http.createServer(async (req, res) => {
     const inst = verify(req, path, raw); if (!inst) return send(res, 401, { error: { code: 401, message: 'unsigned' } });
     let j; try { j = JSON.parse(raw.toString('utf8')); } catch (e) { return send(res, 400, { error: { code: 400, message: 'bad json' } }); }
     if (path === '/v1/chat') return await chat(req, res, inst, j, ip);
+    if (path === '/v1/talk') return await talk(req, res, inst, j);
     if (path === '/v1/me') return send(res, 200, await status(inst));
     if (path === '/v1/verify') { const r = await billing.verify(inst, j); log('verify', r.code); return send(res, r.code, r.body); }
     if (path === '/v1/reward') {   // test-ads mode only: the app reports a finished rewarded ad (real ads use /v1/ssv instead)
@@ -250,5 +312,11 @@ const server = http.createServer(async (req, res) => {
     if (!res.headersSent) send(res, 500, { error: { code: 500, message: 'server error' } }); else res.end();
   }
 });
+// v1.0.1 keep warm: the free host sleeps after 15 min without inbound traffic (a cold start costs 16-60 s on her first reply).
+// It pings its own public URL every 10 min (goes through Render's edge = inbound traffic). A GitHub Actions cron is the backup waker.
+const SELF = env('KEEPALIVE_URL', env('RENDER_EXTERNAL_URL', ''));
+if (SELF && env('KEEPALIVE', '1') === '1') setInterval(() => { fetch(SELF.replace(/\/$/, '') + '/healthz', { signal: AbortSignal.timeout(20000) }).catch(() => {}); }, num('KEEPALIVE_MIN', 10) * 60 * 1000).unref();
+module.exports = { sanitize, speakOf };
+if (require.main !== module) { /* imported by tests */ } else
 server.listen(PORT, () => log('aipet-proxy listening', PORT, 'keys', keys.length, 'secrets', APP_SECRETS.length));
 setInterval(() => { rollDay(); log('stats', JSON.stringify({ day, budget, installs: perInstall.size, keys: keys.map(k => ({ id: k.id, ok: k.ok, fail: k.fail, auth: k.auth, cooling: Object.keys(k.cool).filter(m => k.cool[m] > Date.now()) })) })); }, 30 * 60 * 1000).unref();
